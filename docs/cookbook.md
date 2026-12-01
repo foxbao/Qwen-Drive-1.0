@@ -13,6 +13,7 @@ and `PYTHONPATH=src` when running from a checkout instead of `pip install -e .`.
 - [Packing frames for faster loading](#packing-frames-for-faster-loading)
 - [Perception](#perception)
 - [Visualizing results](#visualizing-results)
+- [Qingdao camera-only smoke inference](#qingdao-camera-only-smoke-inference)
 
 ## The three inference modes
 
@@ -193,3 +194,10 @@ python scripts/demo.py ... --plot demo.png
 python scripts/visualize_perception.py \
     --frames data/demo/perception --predictions outputs/perception_demo
 ```
+
+## Qingdao camera-only smoke inference
+
+For the local Qingdao 8-LiDAR sample data, use the adapter documented in
+[`qingdao_camera_inference.md`](qingdao_camera_inference.md). It maps cameras by optical
+heading, creates the required history/future ego fields from localization, and runs the
+original VLA without using LiDAR or labels.

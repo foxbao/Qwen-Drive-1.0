@@ -1,0 +1,20 @@
+# Heuristic quality review for Qingdao planning windows.
+# These thresholds produce review labels; they do not delete source data.
+
+[scoring]
+dataset_root = "/cloud/cloud-ssd1/qwen-drive/datasets/qingdao_8lidar_data"
+output_dir = "outputs/qingdao-trajectory-review"
+history_seconds = 1.5
+future_seconds = 5.0
+metric_hz = 10.0
+min_future_coverage = 0.98
+max_position_gap_seconds = 0.25
+max_speed_mps = 20.0
+max_accel_mps2 = 6.0
+max_jerk_mps3 = 8.0
+max_yaw_rate_rps = 1.2
+max_lateral_accel_mps2 = 5.0
+min_net_displacement_ratio = 0.35
+low_speed_mps = 1.0
+low_speed_fraction = 0.80
+min_path_length_m = 2.0

@@ -1,0 +1,41 @@
+# Qingdao Planning Expert training configuration (reasoning conditioning).
+#
+# This is the same data as the direct configuration. Reasoning is NOT a data label:
+# the frozen VLM greedily writes a one-sentence rationale at training time and its
+# resulting KV cache conditions the trajectory loss (src/qwen_drive/training.py,
+# src/qwen_drive/scene.py REASONING_REQUEST). Only the trajectory loss is trained.
+#
+# Caveat specific to Qingdao: the frozen VLM is NAVSIM/Europe-domain, so the rationale
+# it writes for out-of-domain Qingdao images may be low quality. If the generated text
+# looks unusable, prefer the direct configuration until the VLM vision path is adapted.
+
+[training]
+model = "/home/baojiali/Downloads/public_code/Qwen-Drive-1.0/Qwen-Drive-1.0-4B"
+planner = "/home/baojiali/Downloads/public_code/Qwen-Drive-1.0/Qwen-Drive-1.0-4B/planner-sft"
+scenes = "/home/baojiali/Downloads/qwen-drive/datasets/qingdao_8lidar_data/prepared/qingdao_qwen_train.jsonl"
+val_scenes = "/home/baojiali/Downloads/qwen-drive/datasets/qingdao_8lidar_data/prepared/qingdao_qwen_val.jsonl"
+image_root = "/"
+val_image_root = "/"
+output = "/home/baojiali/Downloads/public_code/Qwen-Drive-1.0/outputs/planner-qingdao-reasoning-epoch1"
+
+epochs = 1
+batch_size = 1
+gradient_accumulation_steps = 1
+learning_rate = 1e-5
+weight_decay = 0.01
+warmup_steps = 0
+max_grad_norm = 1.0
+checkpoint_every_steps = 1000
+keep_last_checkpoints = 2
+seed = 3407
+device = "cuda:0"
+dtype = "bfloat16"
+attn_implementation = "sdpa"
+conditioning_mode = "reasoning"
+max_reasoning_tokens = 96
+
+# For a fast pilot, override with:
+#   LIMIT=200 VAL_LIMIT=50 CONFIG_FILE=configs/qingdao_planner_reasoning_train.toml \
+#     bash scripts/run_navsim_planner_train.sh
+#
+# See docs/qingdao_planning_finetune.md for the data build and split commands.
