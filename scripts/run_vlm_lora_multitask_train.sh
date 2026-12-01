@@ -26,6 +26,7 @@ One-off overrides:
   VAL_SAMPLES_PER_TASK=1      validation examples per task
   TASK_SEQUENCE=navsim,drivelm,aokvqa  deterministic debug task order
   OUTPUT_DIR=...              checkpoint/log directory
+  RESUME=...                  resume from a checkpoint directory
   NO_SAVE_CHECKPOINT=1        don't write the large planner checkpoint (smoke tests)
   CONDA_ENV=qwen-drive        conda environment
 
@@ -56,6 +57,7 @@ append_if_set() {
 
 append_if_set MAX_STEPS --max-steps
 append_if_set OUTPUT_DIR --output
+append_if_set RESUME --resume
 append_if_set NAVSIM_TRAIN_LIMIT --navsim-train-limit
 append_if_set NAVSIM_VAL_LIMIT --navsim-val-limit
 append_if_set VAL_SAMPLES_PER_TASK --val-samples-per-task

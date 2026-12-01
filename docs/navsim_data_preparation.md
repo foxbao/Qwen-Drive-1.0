@@ -429,6 +429,9 @@ outputs/planner-navsim-epoch1/
 
 正式 trainer 会显示训练和验证的 tqdm 进度条，包含已处理 scene 数量、当前 loss 和
 optimizer step；旧版本只在整个 epoch 结束后输出一次，容易看起来像卡住。
+Planning Expert 用 FP32 主参数和 AdamW 状态更新，前向仍使用 BF16 autocast。每个 epoch
+会按固定 seed 打乱 NAVSIM 样本顺序。默认每 1000 个 optimizer step 保存一次可恢复 checkpoint，
+只保留最近 2 个，位置在输出目录的 `checkpoints/step-XXXXXXXX/`。
 
 当前 trainer 的实际 `batch_size` 固定为 1；`--batch-size 2` 会被脚本拒绝。可以通过：
 
@@ -441,10 +444,10 @@ GRAD_ACCUM_STEPS=4 bash scripts/run_navsim_planner_train.sh
 prefill 变成 4 倍快。真正的 `batch_size > 1` 需要额外实现输入 padding、变长图像 token
 和 cache batching，不能只修改一个命令行参数。
 
-如果训练中断并且已有完整 epoch 的 checkpoint，可以这样继续：
+如果训练中断，可以从最近的周期 checkpoint 继续；恢复会还原样本顺序、随机数状态和优化器：
 
 ```bash
-RESUME=outputs/planner-navsim-epoch1 \
+RESUME=outputs/planner-navsim-epoch1/checkpoints/step-00001000 \
   bash scripts/run_navsim_planner_train.sh
 ```
 

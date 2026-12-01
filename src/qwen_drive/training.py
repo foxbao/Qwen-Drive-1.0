@@ -30,6 +30,7 @@ import torch
 __all__ = [
     "make_flow_batch",
     "masked_endpoint_mse",
+    "accumulation_group_size",
     "prefill_frozen_vlm",
     "prefill_conditioned_vlm",
 ]
@@ -188,3 +189,13 @@ def masked_endpoint_mse(
     if valid_coordinates.item() == 0:
         return prediction.sum() * 0.0
     return (error * weights).sum() / valid_coordinates
+
+
+def accumulation_group_size(batch_index: int, num_batches: int, accumulation_steps: int) -> int:
+    """Return the actual microbatch count in the accumulation group for an index."""
+    if num_batches < 1 or accumulation_steps < 1:
+        raise ValueError("num_batches and accumulation_steps must be positive")
+    if not 0 <= batch_index < num_batches:
+        raise ValueError(f"batch_index must be in [0, {num_batches}), got {batch_index}")
+    group_start = (batch_index // accumulation_steps) * accumulation_steps
+    return min(accumulation_steps, num_batches - group_start)

@@ -28,6 +28,8 @@ One-off overrides:
   GRAD_ACCUM_STEPS=4    effective batch size = 1 * 4
   CONDITIONING_MODE=reasoning   train with the frozen VLM's generated rationale cache
   MAX_REASONING_TOKENS=96      cap the generated rationale length
+  CHECKPOINT_EVERY_STEPS=1000  periodic resumable checkpoint interval; 0 disables
+  KEEP_LAST_CHECKPOINTS=2      number of periodic checkpoints to retain
   OUTPUT_DIR=...        planner checkpoint directory
   LORA_ADAPTER=...      frozen PEFT VLM adapter for Stage 2 training
   RESUME=...             resume from a trainer checkpoint directory
@@ -81,6 +83,8 @@ append_if_set LEARNING_RATE --learning-rate
 append_if_set WEIGHT_DECAY --weight-decay
 append_if_set WARMUP_STEPS --warmup-steps
 append_if_set MAX_GRAD_NORM --max-grad-norm
+append_if_set CHECKPOINT_EVERY_STEPS --checkpoint-every-steps
+append_if_set KEEP_LAST_CHECKPOINTS --keep-last-checkpoints
 append_if_set SEED --seed
 append_if_set DEVICE --device
 append_if_set DTYPE --dtype

@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
+import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -69,6 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--navsim-train-limit", type=int, default=None)
     parser.add_argument("--navsim-val-limit", type=int, default=None)
     parser.add_argument("--val-samples-per-task", type=int, default=None)
+    parser.add_argument("--resume", type=Path, default=None, help="resume from a saved trainer checkpoint")
     parser.add_argument(
         "--task-sequence",
         default=None,
@@ -85,6 +89,7 @@ def parse_args() -> argparse.Namespace:
     training = args.config_payload["training"]
     args.max_steps = args.max_steps if args.max_steps is not None else int(training["max_steps"])
     args.output = (args.output or Path(training["output"])).expanduser()
+    args.resume = args.resume.expanduser().resolve() if args.resume is not None else None
     args.navsim_train_limit = (
         args.navsim_train_limit
         if args.navsim_train_limit is not None
@@ -201,6 +206,7 @@ def navsim_loss(
     device: torch.device,
     *,
     training: bool,
+    compute_dtype: torch.dtype,
 ) -> torch.Tensor:
     """Differentiable VLM prefill and Planning Expert endpoint loss for one scene."""
     if sample.future_trajectory is None or sample.future_valid is None:
@@ -239,25 +245,30 @@ def navsim_loss(
             noise=torch.zeros_like(target),
         )
     expert = model.planning_expert
-    history_queries = expert.encode_history(
-        history,
-        inputs["nav_command"],
-        inputs["history_velocity"].float(),
-        inputs["history_acceleration"].float(),
-    )
-    prediction = expert.predict_endpoint(
-        noisy,
-        flow_time,
-        history_queries,
-        scene_cache,
-        anchor,
-        inputs["nav_command"],
-        inputs["ego_status"].float(),
-    )
+    with torch.autocast(
+        device_type=device.type,
+        dtype=compute_dtype,
+        enabled=compute_dtype != torch.float32,
+    ):
+        history_queries = expert.encode_history(
+            history,
+            inputs["nav_command"],
+            inputs["history_velocity"].float(),
+            inputs["history_acceleration"].float(),
+        )
+        prediction = expert.predict_endpoint(
+            noisy,
+            flow_time,
+            history_queries,
+            scene_cache,
+            anchor,
+            inputs["nav_command"],
+            inputs["ego_status"].float(),
+        )
     return masked_endpoint_mse(prediction, target, valid.unsqueeze(0))
 
 
-def save_checkpoint(model, optimizer, output: Path, state: dict) -> None:
+def _write_checkpoint(model, optimizer, output: Path, state: dict) -> None:
     output.mkdir(parents=True, exist_ok=True)
     adapter_dir = output / "lora_adapter"
     model.vlm.save_pretrained(adapter_dir)
@@ -271,6 +282,59 @@ def save_checkpoint(model, optimizer, output: Path, state: dict) -> None:
     with (output / "config.json").open("w") as handle:
         json.dump(model.planning_expert.config.to_dict(), handle, indent=2)
     torch.save({"optimizer": optimizer.state_dict(), **state}, output / "trainer_state.pt")
+
+
+def save_checkpoint(model, optimizer, output: Path, state: dict) -> None:
+    temporary = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    if temporary.exists():
+        shutil.rmtree(temporary)
+    _write_checkpoint(model, optimizer, temporary, state)
+    os.replace(temporary, output)
+
+
+def prune_checkpoints(output: Path, keep: int) -> None:
+    checkpoints = output / "checkpoints"
+    if not checkpoints.is_dir():
+        return
+    candidates = sorted(
+        (path for path in checkpoints.glob("step-*") if re.fullmatch(r"step-\d{8}", path.name)),
+        key=lambda path: path.name,
+    )
+    for stale in candidates[:-keep]:
+        shutil.rmtree(stale)
+
+
+def rng_state(rng: random.Random) -> dict:
+    return {
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "python": rng.getstate(),
+    }
+
+
+def restore_rng_state(state: dict, rng: random.Random) -> None:
+    rng.setstate(state["python"])
+    torch.set_rng_state(state["torch"].cpu())
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([item.cpu() for item in state["cuda"]])
+
+
+def sample_validation_rows(dataset, count: int, rng: random.Random, *, indexed: bool):
+    indices = list(range(len(dataset)))
+    rng.shuffle(indices)
+    indices = indices[: min(count, len(indices))]
+    if indexed:
+        return [dataset.sample_by_index(index) for index in indices]
+    return [dataset[index] for index in indices]
+
+
+def grad_norm(parameters) -> float:
+    norms = [
+        torch.linalg.vector_norm(parameter.grad.detach().float(), 2)
+        for parameter in parameters
+        if parameter.grad is not None
+    ]
+    return float(torch.linalg.vector_norm(torch.stack(norms), 2)) if norms else 0.0
 
 
 def main() -> None:
@@ -290,6 +354,10 @@ def main() -> None:
     task_names = [task for task in TASKS if float(task_weights.get(task, 0.0)) > 0]
     if not task_names:
         raise ValueError("at least one task weight must be positive")
+    checkpoint_every = int(training_cfg.get("checkpoint_every_steps", 100))
+    keep_checkpoints = int(training_cfg.get("keep_last_checkpoints", 2))
+    if checkpoint_every < 0 or keep_checkpoints < 1:
+        raise ValueError("checkpoint interval must be non-negative and retention must be positive")
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
@@ -310,15 +378,26 @@ def main() -> None:
         dtype=DTYPES[dtype_name],
         attn_implementation=training_cfg.get("attn_implementation", "sdpa"),
     ).to(device)
-    model.vlm = add_lora_adapter(
-        model.vlm,
-        rank=int(lora_cfg.get("rank", 8)),
-        alpha=int(lora_cfg.get("alpha", 16)),
-        dropout=float(lora_cfg.get("dropout", 0.05)),
-        target_modules=lora_cfg.get("target_modules", list(DEFAULT_TARGET_MODULES)),
-    )
-    model.vlm.to(device).train()
     train_planner = bool(training_cfg.get("train_planner", True))
+    if train_planner:
+        model.planning_expert.float()
+    if args.resume is not None:
+        if not args.resume.is_dir():
+            raise FileNotFoundError(f"resume checkpoint directory does not exist: {args.resume}")
+        model.load_planner(args.resume)
+        model.load_lora_adapter(args.resume / "lora_adapter", is_trainable=True)
+    else:
+        model.vlm = add_lora_adapter(
+            model.vlm,
+            rank=int(lora_cfg.get("rank", 8)),
+            alpha=int(lora_cfg.get("alpha", 16)),
+            dropout=float(lora_cfg.get("dropout", 0.05)),
+            target_modules=lora_cfg.get("target_modules", list(DEFAULT_TARGET_MODULES)),
+        )
+    for parameter in model.vlm.parameters():
+        if parameter.requires_grad:
+            parameter.data = parameter.data.float()
+    model.vlm.to(device).train()
     for parameter in model.planning_expert.parameters():
         parameter.requires_grad_(train_planner)
     if train_planner:
@@ -337,6 +416,14 @@ def main() -> None:
     ]
     if base_trainable:
         raise RuntimeError(f"unexpected non-LoRA VLM trainable parameters: {base_trainable[:5]}")
+    low_precision_trainables = [
+        name for name, parameter in model.vlm.named_parameters()
+        if parameter.requires_grad and parameter.dtype != torch.float32
+    ]
+    if low_precision_trainables:
+        raise RuntimeError(f"LoRA parameters must be FP32 masters: {low_precision_trainables[:5]}")
+    if train_planner and any(parameter.dtype != torch.float32 for parameter in planner_parameters):
+        raise RuntimeError("trainable Planning Expert parameters must be FP32 masters")
 
     print("loading NAVSIM train/validation scenes", flush=True)
     navsim_train = list(
@@ -429,13 +516,22 @@ def main() -> None:
         datasets["aokvqa"] = aok_train
     val_rng = random.Random(args.seed + 1)
     val_count = args.val_samples_per_task
-    val_samples = {"navsim": navsim_val[:val_count]}
+    val_samples = {
+        "navsim": sample_validation_rows(navsim_val, val_count, val_rng, indexed=False)
+    }
     if drivelm_val is not None:
-        val_samples["drivelm"] = [drivelm_val.sample(val_rng) for _ in range(val_count)]
+        val_samples["drivelm"] = sample_validation_rows(
+            drivelm_val, val_count, val_rng, indexed=True
+        )
     if aok_val is not None:
-        val_samples["aokvqa"] = [aok_val.sample(val_rng) for _ in range(val_count)]
+        val_samples["aokvqa"] = sample_validation_rows(
+            aok_val, val_count, val_rng, indexed=True
+        )
     population = [task for task in task_names if task in datasets]
     weights = [float(task_weights[task]) for task in population]
+    total_weight = sum(weights)
+    probabilities = {task: weight / total_weight for task, weight in zip(population, weights)}
+    print(f"task sampling probabilities: {probabilities}", flush=True)
     debug_sequence = args.task_sequence
     if debug_sequence and any(task not in population for task in debug_sequence):
         raise ValueError("--task-sequence includes a task with zero configured sampling weight")
@@ -443,9 +539,26 @@ def main() -> None:
     output = resolve_path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     log_path = output / "metrics.jsonl"
-    update = 0
+    global_step = 0
+    task_draws = {task: 0 for task in TASKS}
+    task_grad_norm_sum = {task: {"lora": 0.0, "planner": 0.0} for task in TASKS}
+    task_grad_norm_count = {task: 0 for task in TASKS}
+    if args.resume is not None:
+        state_path = args.resume / "trainer_state.pt"
+        if state_path.is_file():
+            state = torch.load(state_path, map_location=device, weights_only=False)
+            optimizer.load_state_dict(state["optimizer"])
+            global_step = int(state.get("global_step", 0))
+            task_draws.update(state.get("task_draws", {}))
+            task_grad_norm_sum.update(state.get("task_grad_norm_sum", {}))
+            task_grad_norm_count.update(state.get("task_grad_norm_count", {}))
+            if state.get("rng_state") is not None:
+                restore_rng_state(state["rng_state"], rng)
+        print(f"resuming from optimizer update {global_step}", flush=True)
     progress = tqdm(
-        range(args.max_steps),
+        range(global_step, args.max_steps),
+        total=args.max_steps,
+        initial=global_step,
         desc="VLM LoRA multitask training",
         unit="update",
         dynamic_ncols=True,
@@ -460,9 +573,16 @@ def main() -> None:
                 if debug_sequence
                 else rng.choices(population, weights=weights, k=1)[0]
             )
+            task_draws[task] += 1
             if task == "navsim":
                 sample = rng.choice(datasets[task])
-                raw_loss = navsim_loss(model, sample, device, training=True)
+                raw_loss = navsim_loss(
+                    model,
+                    sample,
+                    device,
+                    training=True,
+                    compute_dtype=DTYPES[dtype_name],
+                )
             else:
                 sample = datasets[task].sample(rng)
                 raw_loss = vqa_loss(
@@ -489,19 +609,26 @@ def main() -> None:
 
         if any(parameter.grad is not None for parameter in model.vlm.parameters() if not parameter.requires_grad):
             raise RuntimeError("frozen VLM base unexpectedly received gradients")
-        torch.nn.utils.clip_grad_norm_(
+        adapter_grad_norm = grad_norm(adapter_parameters)
+        planner_grad_norm = grad_norm(planner_parameters)
+        combined_grad_norm = torch.nn.utils.clip_grad_norm_(
             [*adapter_parameters, *planner_parameters], float(training_cfg.get("max_grad_norm", 1.0))
         )
+        if accumulation == 1:
+            task = next(task for task, rows in losses.items() if rows)
+            task_grad_norm_sum[task]["lora"] += adapter_grad_norm
+            task_grad_norm_sum[task]["planner"] += planner_grad_norm
+            task_grad_norm_count[task] += 1
         optimizer.step()
         values = {task: sum(rows) / len(rows) for task, rows in losses.items() if rows}
         progress.set_postfix(
             task="+".join(values),
             loss=" ".join(f"{key}={value:.4g}" for key, value in values.items()),
         )
-        update += 1
+        global_step = update + 1
 
         eval_every = int(training_cfg.get("eval_every", 0))
-        should_evaluate = (eval_every > 0 and update % eval_every == 0) or update == args.max_steps
+        should_evaluate = (eval_every > 0 and global_step % eval_every == 0) or global_step == args.max_steps
         if should_evaluate:
             model.vlm.eval()
             model.planning_expert.eval()
@@ -511,7 +638,13 @@ def main() -> None:
                     vals = []
                     for sample in val_samples[task]:
                         if task == "navsim":
-                            loss = navsim_loss(model, sample, device, training=False)
+                            loss = navsim_loss(
+                                model,
+                                sample,
+                                device,
+                                training=False,
+                                compute_dtype=DTYPES[dtype_name],
+                            )
                         else:
                             loss = vqa_loss(
                                 model,
@@ -523,23 +656,69 @@ def main() -> None:
                             )
                         vals.append(float(loss))
                     validation[task] = sum(vals) / len(vals)
-            row = {"step": update, "train_loss": values, "val_loss": validation}
+            row = {
+                "step": global_step,
+                "train_loss": values,
+                "val_loss": validation,
+                "val_sample_count": {task: len(samples) for task, samples in val_samples.items()},
+                "task_draws": dict(task_draws),
+                "mean_task_grad_norm": {
+                    task: {
+                        group: value / task_grad_norm_count[task]
+                        for group, value in task_grad_norm_sum[task].items()
+                    }
+                    for task in TASKS
+                    if task_grad_norm_count[task]
+                }
+                if accumulation == 1
+                else None,
+                "combined_grad_norm": float(combined_grad_norm),
+            }
             with log_path.open("a") as handle:
                 handle.write(json.dumps(row) + "\n")
-            print(f"\nstep {update}: validation losses={validation}", flush=True)
+            print(f"\nstep {global_step}: validation losses={validation}", flush=True)
+            task_grad_norm_sum = {task: {"lora": 0.0, "planner": 0.0} for task in TASKS}
+            task_grad_norm_count = {task: 0 for task in TASKS}
             model.vlm.train()
             if train_planner:
                 model.planning_expert.train()
             else:
                 model.planning_expert.eval()
 
+        if (
+            not args.no_save_checkpoint
+            and checkpoint_every > 0
+            and global_step % checkpoint_every == 0
+        ):
+            checkpoint_dir = output / "checkpoints" / f"step-{global_step:08d}"
+            save_checkpoint(
+                model,
+                optimizer,
+                checkpoint_dir,
+                {
+                    "global_step": global_step,
+                    "task_draws": dict(task_draws),
+                    "task_grad_norm_sum": dict(task_grad_norm_sum),
+                    "task_grad_norm_count": dict(task_grad_norm_count),
+                    "rng_state": rng_state(rng),
+                    "config": config,
+                    "trainable_lora_parameters": adapter_count,
+                    "train_planner": train_planner,
+                },
+            )
+            prune_checkpoints(output, keep_checkpoints)
+
     if not args.no_save_checkpoint:
-        save_checkpoint(
+        _write_checkpoint(
             model,
             optimizer,
             output,
             {
-                "global_step": update,
+                "global_step": global_step,
+                "task_draws": dict(task_draws),
+                "task_grad_norm_sum": dict(task_grad_norm_sum),
+                "task_grad_norm_count": dict(task_grad_norm_count),
+                "rng_state": rng_state(rng),
                 "args": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items() if key != "config_payload"},
                 "config": config,
                 "trainable_lora_parameters": adapter_count,

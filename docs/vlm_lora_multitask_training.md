@@ -16,6 +16,8 @@ reasoning-conditioned pilot 已有独立机制，但当前联合 LoRA 的 NAVSIM
 不生成/监督 reasoning 文本。DriveLM 按 scene 做稳定的 5% holdout，A-OKVQA 使用官方 val，
 避免近似相同帧跨到训练与验证两边。VQA loss 只计算 assistant 答案 token，不计算问题和图像
 token。训练脚本会在反向传播时检查 LoRA 梯度；NAVSIM 还会检查 Planning Expert 梯度。
+LoRA 与可训练 Planning Expert 使用 FP32 主参数和 AdamW 状态，前向按配置使用 BF16 autocast。
+任务权重决定抽样概率，`loss_weights` 另行缩放损失；两者相同不保证各任务梯度影响相同。
 
 数据不需要额外转换；adapter 直接读现有 NAVSIM JSONL、DriveLM JSON 和 A-OKVQA JSON/COCO 图片。
 首次运行会检查图像路径完整性，数据较大时这一步会花一点时间。
@@ -51,9 +53,23 @@ MAX_STEPS=200 OUTPUT_DIR=outputs/vlm-lora-multitask-pilot-200 \
   bash scripts/run_vlm_lora_multitask_train.sh
 ```
 
-当前默认是 batch size 1、梯度累积 1、bf16、SDPA、LoRA rank 8。DriveLM/A-OKVQA 每张图像
+当前默认是 batch size 1、梯度累积 1、bf16、SDPA、LoRA rank 8。默认每 100 个 optimizer update
+写一个可恢复 checkpoint，保留最近 2 个，位于输出目录的 `checkpoints/step-XXXXXXXX/`。
+例如从第 100 步的 checkpoint 继续到总计 500 步：
+
+```bash
+MAX_STEPS=500 \
+RESUME=outputs/vlm-lora-multitask-pilot-200/checkpoints/step-00000100 \
+OUTPUT_DIR=outputs/vlm-lora-multitask-pilot-200 \
+  bash scripts/run_vlm_lora_multitask_train.sh
+```
+
+DriveLM/A-OKVQA 每张图像
 默认限制为 230,400 像素，以控制六相机问答的显存；NAVSIM 图像分辨率保持原设置。NAVSIM
-轨迹样本在更新之间按配置比例抽样。`metrics.jsonl` 记录每次评估的三个任务训练/验证 loss。观察 loss 是否有限、
+轨迹样本在更新之间按配置比例抽样。`metrics.jsonl` 记录每次评估的三个任务训练/验证 loss、
+验证样本数、累计任务抽样次数，以及累积步数为 1 时各任务对 LoRA 和 Planning Expert
+参数的平均梯度范数。验证样本从各自验证集无重复抽取；小样本数只
+用于训练监控，不代替完整的 NAVSIM 推理与 QA 指标。观察 loss 是否有限、
 各任务是否都在下降后，再生成固定 NAVSIM validation predictions 并计算 ADE/FDE；DriveLM 和
 A-OKVQA 还需分别跑答案准确率评估。loss 下降只能证明优化目标在拟合，不能代替这些任务指标。
 

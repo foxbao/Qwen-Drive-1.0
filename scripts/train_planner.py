@@ -24,6 +24,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import random
+import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -46,7 +50,12 @@ from qwen_drive import QwenDriveForPlanning
 from qwen_drive.benchmarks import BenchmarkSample, read_scene_file
 from qwen_drive.images import ImageArchive
 from qwen_drive.trajectory import normalize_history, normalize_trajectory
-from qwen_drive.training import make_flow_batch, masked_endpoint_mse, prefill_conditioned_vlm
+from qwen_drive.training import (
+    accumulation_group_size,
+    make_flow_batch,
+    masked_endpoint_mse,
+    prefill_conditioned_vlm,
+)
 
 DTYPES = {
     "bfloat16": torch.bfloat16,
@@ -73,6 +82,8 @@ CONFIG_KEYS = {
     "weight_decay",
     "warmup_steps",
     "max_grad_norm",
+    "checkpoint_every_steps",
+    "keep_last_checkpoints",
     "limit",
     "val_limit",
     "resume",
@@ -99,6 +110,8 @@ DEFAULTS = {
     "weight_decay": 0.01,
     "warmup_steps": 0,
     "max_grad_norm": 1.0,
+    "checkpoint_every_steps": 1000,
+    "keep_last_checkpoints": 2,
     "limit": None,
     "val_limit": None,
     "resume": None,
@@ -185,6 +198,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=argparse.SUPPRESS)
     parser.add_argument("--warmup-steps", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--max-grad-norm", type=float, default=argparse.SUPPRESS)
+    parser.add_argument("--checkpoint-every-steps", type=int, default=argparse.SUPPRESS)
+    parser.add_argument("--keep-last-checkpoints", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--limit", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--val-limit", type=int, default=argparse.SUPPRESS)
     parser.add_argument("--resume", default=argparse.SUPPRESS, help="checkpoint directory to resume")
@@ -327,26 +342,32 @@ def make_training_record(
     }
 
 
-def record_loss(expert, record: dict) -> torch.Tensor:
-    history_queries = expert.encode_history(
-        record["history"],
-        record["nav_command"],
-        record["history_velocity"],
-        record["history_acceleration"],
-    )
-    prediction = expert.predict_endpoint(
-        record["noisy"],
-        record["flow_time"],
-        history_queries,
-        record["scene_cache"],
-        record["anchor"],
-        record["nav_command"],
-        record["ego_status"],
-    )
+def record_loss(expert, record: dict, compute_dtype: torch.dtype) -> torch.Tensor:
+    enabled = compute_dtype != torch.float32
+    with torch.autocast(
+        device_type=record["target"].device.type,
+        dtype=compute_dtype,
+        enabled=enabled,
+    ):
+        history_queries = expert.encode_history(
+            record["history"],
+            record["nav_command"],
+            record["history_velocity"],
+            record["history_acceleration"],
+        )
+        prediction = expert.predict_endpoint(
+            record["noisy"],
+            record["flow_time"],
+            history_queries,
+            record["scene_cache"],
+            record["anchor"],
+            record["nav_command"],
+            record["ego_status"],
+        )
     return masked_endpoint_mse(prediction, record["target"], record["valid"])
 
 
-def save_checkpoint(model, optimizer, scheduler, output: Path, state: dict) -> None:
+def _write_checkpoint(model, optimizer, scheduler, output: Path, state: dict) -> None:
     from safetensors.torch import save_file
 
     output.mkdir(parents=True, exist_ok=True)
@@ -365,6 +386,55 @@ def save_checkpoint(model, optimizer, scheduler, output: Path, state: dict) -> N
     )
 
 
+def save_checkpoint(model, optimizer, scheduler, output: Path, state: dict) -> None:
+    """Write a periodic checkpoint into a fresh directory, then publish it atomically."""
+    temporary = output.with_name(f".{output.name}.tmp-{os.getpid()}")
+    if temporary.exists():
+        shutil.rmtree(temporary)
+    _write_checkpoint(model, optimizer, scheduler, temporary, state)
+    os.replace(temporary, output)
+
+
+def save_final_checkpoint(model, optimizer, scheduler, output: Path, state: dict) -> None:
+    """Publish final model files atomically while retaining logs/checkpoint subdirs."""
+    temporary = output / f".final-tmp-{os.getpid()}"
+    if temporary.exists():
+        shutil.rmtree(temporary)
+    _write_checkpoint(model, optimizer, scheduler, temporary, state)
+    for name in ("model.safetensors", "config.json", "trainer_state.pt"):
+        os.replace(temporary / name, output / name)
+    temporary.rmdir()
+
+
+def prune_checkpoints(output: Path, keep: int) -> None:
+    checkpoints = output / "checkpoints"
+    if not checkpoints.is_dir():
+        return
+    candidates = sorted(
+        (path for path in checkpoints.glob("step-*") if re.fullmatch(r"step-\d{8}", path.name)),
+        key=lambda path: path.name,
+    )
+    for stale in candidates[:-keep]:
+        shutil.rmtree(stale)
+
+
+def rng_state(sampler_generator: torch.Generator) -> dict:
+    return {
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "python": random.getstate(),
+        "sampler": sampler_generator.get_state(),
+    }
+
+
+def restore_rng_state(state: dict, sampler_generator: torch.Generator) -> None:
+    random.setstate(state["python"])
+    torch.set_rng_state(state["torch"].cpu())
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([item.cpu() for item in state["cuda"]])
+    sampler_generator.set_state(state["sampler"].cpu())
+
+
 def evaluate(
     model,
     loader,
@@ -372,6 +442,7 @@ def evaluate(
     *,
     conditioning_mode: str,
     max_reasoning_tokens: int | None,
+    compute_dtype: torch.dtype,
     desc: str = "validation",
 ) -> float:
     losses = []
@@ -394,7 +465,7 @@ def evaluate(
                 conditioning_mode=conditioning_mode,
                 max_reasoning_tokens=max_reasoning_tokens,
             )
-            loss = float(record_loss(model.planning_expert, record))
+            loss = float(record_loss(model.planning_expert, record, compute_dtype))
             losses.append(loss)
             progress.set_postfix(loss=f"{loss:.6f}")
     return sum(losses) / len(losses)
@@ -408,6 +479,8 @@ def main() -> None:
         )
     if args.epochs < 1 or args.gradient_accumulation_steps < 1:
         raise SystemExit("--epochs and --gradient-accumulation-steps must be positive")
+    if args.checkpoint_every_steps < 0 or args.keep_last_checkpoints < 1:
+        raise SystemExit("checkpoint interval must be non-negative and retention must be positive")
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise SystemExit("CUDA is unavailable; pass --device cpu only for a model that fits in RAM")
 
@@ -420,6 +493,9 @@ def main() -> None:
         dtype=DTYPES[args.dtype],
         attn_implementation=args.attn_implementation,
     ).to(device)
+    model.planning_expert.float()
+    if args.resume:
+        model.load_planner(args.resume)
     model.vlm.requires_grad_(False)
     model.vlm.eval()
     model.planning_expert.train()
@@ -458,7 +534,6 @@ def main() -> None:
             args.val_limit,
         )
         print(f"loaded {len(val_samples)} validation scenes", flush=True)
-    train_loader = DataLoader(SceneDataset(train_samples), batch_size=1, collate_fn=lambda x: x[0])
     val_loader = (
         None
         if val_samples is None
@@ -476,34 +551,53 @@ def main() -> None:
         return min(1.0, (step + 1) / warmup)
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_scale)
+    sampler_generator = torch.Generator(device="cpu").manual_seed(args.seed)
     start_epoch = 0
+    resume_batch = 0
+    resume_order = None
+    resume_running = []
     global_step = 0
     if args.resume:
         resume = Path(args.resume)
-        model.load_planner(resume)
         state_path = resume / "trainer_state.pt"
         if state_path.exists():
             state = torch.load(state_path, map_location=device, weights_only=False)
             optimizer.load_state_dict(state["optimizer"])
             scheduler.load_state_dict(state["scheduler"])
-            start_epoch = int(state.get("epoch", 0))
             global_step = int(state.get("global_step", 0))
-        print(f"resuming from epoch {start_epoch}, update {global_step}", flush=True)
+            start_epoch = int(state.get("epoch_index", state.get("epoch", 0)))
+            resume_batch = int(state.get("batch_index", 0))
+            resume_order = state.get("epoch_order")
+            resume_running = list(state.get("running_losses", []))
+            if state.get("rng_state") is not None:
+                restore_rng_state(state["rng_state"], sampler_generator)
+        print(
+            f"resuming from epoch {start_epoch + 1}, sample {resume_batch}, update {global_step}",
+            flush=True,
+        )
 
     output = Path(args.output)
     for epoch in range(start_epoch, args.epochs):
         model.planning_expert.train()
         optimizer.zero_grad(set_to_none=True)
-        running = []
+        running = list(resume_running) if epoch == start_epoch else []
+        order = (
+            list(resume_order)
+            if resume_order is not None and epoch == start_epoch
+            else torch.randperm(len(train_samples), generator=sampler_generator).tolist()
+        )
+        first_batch = resume_batch if epoch == start_epoch else 0
         progress = tqdm(
-            train_loader,
-            total=len(train_loader),
+            range(first_batch, len(order)),
+            total=len(order),
+            initial=first_batch,
             desc=f"epoch {epoch + 1}/{args.epochs} train",
             unit="scene",
             dynamic_ncols=True,
             file=sys.stdout,
         )
-        for index, sample in enumerate(progress):
+        for index in progress:
+            sample = train_samples[order[index]]
             record = make_training_record(
                 sample,
                 model,
@@ -518,14 +612,17 @@ def main() -> None:
                     f"{record['reasoning'] or '<empty>'}",
                     flush=True,
                 )
-            loss = record_loss(model.planning_expert, record)
-            (loss / args.gradient_accumulation_steps).backward()
+            loss = record_loss(model.planning_expert, record, DTYPES[args.dtype])
+            group_size = accumulation_group_size(
+                index, len(order), args.gradient_accumulation_steps
+            )
+            (loss / group_size).backward()
             if any(parameter.grad is not None for parameter in model.vlm.parameters()):
                 raise RuntimeError("frozen VLM unexpectedly received gradients")
             running.append(float(loss.detach()))
             should_update = (
                 (index + 1) % args.gradient_accumulation_steps == 0
-                or index + 1 == len(train_loader)
+                or index + 1 == len(order)
             )
             if should_update:
                 torch.nn.utils.clip_grad_norm_(
@@ -535,6 +632,28 @@ def main() -> None:
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
+                if (
+                    args.checkpoint_every_steps > 0
+                    and global_step % args.checkpoint_every_steps == 0
+                    and index + 1 < len(order)
+                ):
+                    checkpoint_dir = output / "checkpoints" / f"step-{global_step:08d}"
+                    save_checkpoint(
+                        model,
+                        optimizer,
+                        scheduler,
+                        checkpoint_dir,
+                        {
+                            "epoch_index": epoch,
+                            "batch_index": index + 1,
+                            "epoch_order": order,
+                            "running_losses": running,
+                            "global_step": global_step,
+                            "rng_state": rng_state(sampler_generator),
+                            "args": vars(args),
+                        },
+                    )
+                    prune_checkpoints(output, args.keep_last_checkpoints)
             progress.set_postfix(loss=f"{float(loss.detach()):.6f}", step=global_step)
         train_loss = sum(running) / len(running)
         message = f"epoch {epoch + 1}/{args.epochs}: train_loss={train_loss:.6f}"
@@ -546,16 +665,24 @@ def main() -> None:
                 device,
                 conditioning_mode=args.conditioning_mode,
                 max_reasoning_tokens=args.max_reasoning_tokens,
+                compute_dtype=DTYPES[args.dtype],
                 desc=f"epoch {epoch + 1}/{args.epochs} val",
             )
             message += f" val_loss={val_loss:.6f}"
         print(message, flush=True)
-        save_checkpoint(
+        save_final_checkpoint(
             model,
             optimizer,
             scheduler,
             output,
-            {"epoch": epoch + 1, "global_step": global_step, "args": vars(args)},
+            {
+                "epoch": epoch + 1,
+                "epoch_index": epoch + 1,
+                "batch_index": 0,
+                "global_step": global_step,
+                "rng_state": rng_state(sampler_generator),
+                "args": vars(args),
+            },
         )
 
     print(f"saved planner checkpoint to {output}")

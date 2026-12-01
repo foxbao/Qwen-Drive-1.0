@@ -18,7 +18,10 @@ import unittest
 
 import torch
 
+from qwen_drive.configuration_qwen_drive import PlanningExpertConfig
+from qwen_drive.planning_expert import PlanningExpert
 from qwen_drive.training import (
+    accumulation_group_size,
     make_flow_batch,
     masked_endpoint_mse,
     prefill_conditioned_vlm,
@@ -26,6 +29,61 @@ from qwen_drive.training import (
 
 
 class TrainingHelpersTest(unittest.TestCase):
+    def test_accumulation_group_size_handles_short_final_group(self) -> None:
+        sizes = [accumulation_group_size(index, 10, 4) for index in range(10)]
+        self.assertEqual(sizes, [4, 4, 4, 4, 4, 4, 4, 4, 2, 2])
+
+    def test_fp32_planner_masters_train_with_bfloat16_autocast(self) -> None:
+        config = PlanningExpertConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            layers_per_kv=1,
+            time_embed_dim=8,
+            fourier_num_features=4,
+            partial_rotary_factor=0.5,
+            mrope_section=(1, 1, 0),
+        )
+        expert = PlanningExpert(config, 4, 2, 3).float()
+        optimizer = torch.optim.AdamW(expert.parameters(), lr=1e-3)
+        history = torch.randn(1, 1, 3)
+        dynamics = torch.randn(1, 2, 2)
+        nav_command = torch.tensor([0])
+        waypoints = torch.randn(1, 4, 3)
+        flow_time = torch.tensor([0.5])
+        cache = [
+            (
+                torch.randn(1, 6, 2, 8, dtype=torch.bfloat16),
+                torch.randn(1, 6, 2, 8, dtype=torch.bfloat16),
+            )
+        ]
+        anchor = torch.zeros(3, 1, dtype=torch.long)
+        ego_status = torch.randn(1, 8)
+
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            history_queries = expert.encode_history(
+                history, nav_command, dynamics, dynamics
+            )
+            prediction = expert.predict_endpoint(
+                waypoints,
+                flow_time,
+                history_queries,
+                cache,
+                anchor,
+                nav_command,
+                ego_status,
+            )
+        prediction.square().mean().backward()
+        optimizer.step()
+
+        self.assertEqual(prediction.dtype, torch.float32)
+        self.assertTrue(all(parameter.dtype == torch.float32 for parameter in expert.parameters()))
+        self.assertEqual(optimizer.state[expert.out_proj.weight]["exp_avg"].dtype, torch.float32)
+
     def test_flow_batch_interpolates_endpoints(self) -> None:
         target = torch.ones(2, 4, 3)
         noise = torch.zeros_like(target)
@@ -45,14 +103,14 @@ class TrainingHelpersTest(unittest.TestCase):
         target[:, 0] = 2.0
         target[:, 1] = 100.0
         loss = masked_endpoint_mse(prediction, target, torch.tensor([[1, 0, 0]]))
-        self.assertAlmostEqual(float(loss), 4.0, places=6)
+        self.assertAlmostEqual(float(loss.detach()), 4.0, places=6)
         loss.backward()
         self.assertTrue(torch.equal(prediction.grad[:, 1:], torch.zeros(1, 2, 3)))
 
     def test_all_invalid_loss_is_differentiable_zero(self) -> None:
         prediction = torch.randn(1, 3, 3, requires_grad=True)
         loss = masked_endpoint_mse(prediction, torch.zeros_like(prediction), torch.zeros(1, 3))
-        self.assertEqual(float(loss), 0.0)
+        self.assertEqual(float(loss.detach()), 0.0)
         loss.backward()
         self.assertTrue(torch.equal(prediction.grad, torch.zeros_like(prediction)))
 
@@ -60,7 +118,7 @@ class TrainingHelpersTest(unittest.TestCase):
         prediction = torch.zeros(1, 2, 3, requires_grad=True)
         target = torch.tensor([[[1.0, 0.0, 0.0], [float("nan"), 0.0, 0.0]]])
         loss = masked_endpoint_mse(prediction, target, torch.tensor([[1, 0]]))
-        self.assertAlmostEqual(float(loss), 1.0 / 3.0, places=6)
+        self.assertAlmostEqual(float(loss.detach()), 1.0 / 3.0, places=6)
         self.assertTrue(torch.isfinite(loss))
 
     def test_reasoning_prefill_uses_inference_cache_and_detaches_it(self) -> None:
