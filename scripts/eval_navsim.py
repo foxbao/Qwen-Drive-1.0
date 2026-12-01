@@ -48,8 +48,29 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 import numpy as np
 from tqdm import tqdm
 
-from qwen_drive.metrics import navsim_displacement_metrics
-from qwen_drive.trajectory import resample_10hz_to_2hz
+try:
+    from qwen_drive.metrics import navsim_displacement_metrics
+    from qwen_drive.trajectory import resample_10hz_to_2hz
+except (ImportError, ModuleNotFoundError):
+    # Metric-only evaluation also runs in the official NAVSIM environment, which
+    # intentionally does not install the Qwen-Drive model dependencies.
+    def resample_10hz_to_2hz(
+        trajectory: np.ndarray, horizon_s: float = 4.0, source_hz: int = 10,
+        target_hz: int = 2,
+    ) -> np.ndarray:
+        trajectory = np.asarray(trajectory)
+        step = source_hz // target_hz
+        count = int(round(horizon_s * target_hz))
+        indices = [min(trajectory.shape[0] - 1, (k + 1) * step - 1) for k in range(count)]
+        return trajectory[indices]
+
+    def navsim_displacement_metrics(
+        predictions: np.ndarray, ground_truth: np.ndarray, num_poses: int = 40
+    ) -> dict[str, float]:
+        predictions = np.asarray(predictions, dtype=np.float64)[:, :num_poses]
+        ground_truth = np.asarray(ground_truth, dtype=np.float64)[:, :num_poses]
+        distance = np.linalg.norm(predictions[..., :2] - ground_truth[..., :2], axis=-1)
+        return {"ADE_4s": float(distance.mean()), "FDE_4s": float(distance[:, -1].mean())}
 
 PDM_FIELDS = (
     "no_at_fault_collisions",
@@ -133,9 +154,7 @@ def pdm_report(records: list[dict], metric_cache: Path) -> dict[str, float]:
             )
             direct = Trajectory(poses=candidate[:40], trajectory_sampling=sampling)
             rows["direct"].append(
-                asdict(
-                    pdm_score(cache, direct, sampling, simulator, scorer, skip_interpolation=True)
-                )
+                asdict(pdm_score(cache, direct, sampling, simulator, scorer))
             )
         for key, candidates in rows.items():
             best[key].append(max(candidates, key=lambda row: row["score"]))

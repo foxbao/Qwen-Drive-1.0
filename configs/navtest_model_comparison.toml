@@ -1,0 +1,28 @@
+# Paired open-loop trajectory comparison on the same official NAVSIM navtest scenes.
+# Positive delta_ade means the updated model has larger (worse) displacement error.
+
+[review]
+output = "outputs/navtest-model-comparison"
+top_k = 20
+tie_tolerance = 0.000001
+
+[[review.experiments]]
+name = "stage2-vs-direct"
+baseline_name = "direct"
+updated_name = "stage2"
+baseline = "outputs/navtest-direct/predictions.jsonl"
+updated = "outputs/navtest-stage2-full/predictions.jsonl"
+
+[[review.experiments]]
+name = "reasoning-vs-direct"
+baseline_name = "direct"
+updated_name = "reasoning"
+baseline = "outputs/navtest-direct/predictions.jsonl"
+updated = "outputs/navtest-reasoning/predictions.jsonl"
+
+[[review.experiments]]
+name = "reasoning-vs-stage2"
+baseline_name = "stage2"
+updated_name = "reasoning"
+baseline = "outputs/navtest-stage2-full/predictions.jsonl"
+updated = "outputs/navtest-reasoning/predictions.jsonl"
